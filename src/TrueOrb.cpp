@@ -4,16 +4,17 @@
 // The Orb sets a player's display to a humanoid NPC display. That display has a "display extra" record
 // (race, sex, baked skin, clothes), and its model is that NPC's body. For a player who has the Orb's aura,
 // TrueOrb:
-//   1. when the unit caches its display records (0x60AFB0), shows it the native display of the Orb's race
-//      in the player's own sex: the body loads as a real character of that race, with no NPC record;
+//   1. when the unit caches its display records (0x60AFB0) and when it asks for its model file (0x600320),
+//      hands it the record of the Orb race's own display in the player's sex: the body loads as a real
+//      character of that race and sex, with no NPC record;
 //   2. when the model is built (0x5FB200), makes the display ID equal the native display ID for that one
 //      call, so the builder puts on the player's own gear;
 //   3. in CCharacterComponent::Init (0x476B90), sets the race to the Orb's and maps any skin, face or hair
 //      choice that race doesn't have onto one it does (CharSections, CharHairGeosets and
 //      CharacterFacialHairStyles.dbc, read from the client's MPQs);
 //   4. makes the model race getter (0x60C6A0) report the Orb's race, so helmets and the like fit the body.
-// Sex is never changed. Every field change is undone before the hooked call returns, and the race byte
-// UnitRace reads is never written. Players without the Orb are untouched.
+// Sex is never changed. The one field change (native display during the build) and the table changes
+// are undone before the hooked call returns, and the race byte UnitRace reads is never written. Players without the Orb are untouched.
 //
 // Offsets are for the 1.12.1 (5875) client used by Turtle-based servers. MIT license, see LICENSE.
 
@@ -33,6 +34,7 @@ enum : uintptr_t {
     UNIT_CACHE_DISPLAY = 0x60AFB0,   // void __thiscall CGUnit_C::CacheDisplayRecords()
     UNIT_BUILD_COMPONENT = 0x5FB200, // void __thiscall CGUnit_C::BuildCharacterComponent()
     UNIT_GET_MODEL_RACE = 0x60C6A0,  // int __thiscall CGUnit_C::GetModelRace(): extra's race, else own
+    UNIT_GET_MODEL_PATH = 0x600320,  // const char *__thiscall CGUnit_C::GetModelPath() (vtable +0x28)
     COMPONENT_INIT = 0x476B90,       // void __thiscall CCharacterComponent::Init(ComponentData *)
     DISPLAY_DB_RECORDS = 0xC0DE90,   // CreatureDisplayInfo: record pointers by ID
     DISPLAY_DB_MAX_ID = 0xC0DE94,
@@ -193,7 +195,11 @@ static void FitToRace(ComponentData &cd) {
 
 // ---- Orb players ---------------------------------------------------------------------------------------
 
-static std::unordered_map<uint64_t, uint32_t> g_orbRace; // player GUID -> race the Orb picked
+struct OrbLook {
+    uint32_t race; // the race the Orb picked
+    uint32_t body; // that race's own display in the player's sex
+};
+static std::unordered_map<uint64_t, OrbLook> g_orb; // player GUID -> look
 
 static bool HasOrbAura(void *data) {
     for (uint32_t i = 0; i < 48; i++)
@@ -218,22 +224,51 @@ static uint32_t DisplayExtraRace(uint32_t displayId) {
 
 static bool IsPlayer(void *data) { return (At<uint32_t>(data, DATA_TYPEMASK) & TYPEMASK_PLAYER) != 0; }
 
-// the Orb race for a unit TrueOrb is showing as a real character, or 0
-static uint32_t OrbRaceOf(void *unit) {
-    if (g_orbRace.empty() || !unit)
-        return 0;
-    const auto it = g_orbRace.find(At<uint64_t>(unit, UNIT_GUID));
-    return it != g_orbRace.end() ? it->second : 0;
+// the look of a unit TrueOrb is showing as a real character, or null
+static const OrbLook *OrbLookOf(void *unit) {
+    if (g_orb.empty() || !unit)
+        return nullptr;
+    const auto it = g_orb.find(At<uint64_t>(unit, UNIT_GUID));
+    return it != g_orb.end() ? &it->second : nullptr;
 }
+static uint32_t OrbRaceOf(void *unit) {
+    const OrbLook *look = OrbLookOf(unit);
+    return look ? look->race : 0;
+}
+
+// Points the display table's entry for the unit's (Orb) display at the body's record until destroyed: code
+// that looks the display up then gets the body. The unit's own fields are never changed, so nothing can
+// pick up a stand-in value.
+struct BodyRecord {
+    void **slot = nullptr;
+    void *saved = nullptr;
+    BodyRecord(void *data, uint32_t body) {
+        const uint32_t display = At<uint32_t>(data, DATA_DISPLAYID);
+        const uint32_t maxId = Global<uint32_t>(Off::DISPLAY_DB_MAX_ID);
+        void **records = Global<void **>(Off::DISPLAY_DB_RECORDS);
+        if (display > maxId || body > maxId || !records[body])
+            return;
+        slot = &records[display];
+        saved = *slot;
+        *slot = records[body];
+    }
+    ~BodyRecord() {
+        if (slot)
+            *slot = saved;
+    }
+    bool Ok() const { return slot != nullptr; }
+};
 
 // ---- hooks ---------------------------------------------------------------------------------------------
 
 using UnitThiscall_t = void(__fastcall *)(void *unit, void *edx);
 using GetModelRace_t = uint32_t(__fastcall *)(void *unit, void *edx);
+using GetModelPath_t = const char *(__fastcall *)(void *unit, void *edx);
 using ComponentInit_t = void(__fastcall *)(void *component, void *edx, ComponentData *data);
 static UnitThiscall_t CacheDisplay_o = nullptr;
 static UnitThiscall_t BuildComponent_o = nullptr;
 static GetModelRace_t GetModelRace_o = nullptr;
+static GetModelPath_t GetModelPath_o = nullptr;
 static ComponentInit_t ComponentInit_o = nullptr;
 
 static uint32_t g_buildRace = 0; // Orb race of the player whose model is being built, 0 otherwise
@@ -243,25 +278,32 @@ static void __fastcall CacheDisplay_h(void *unit, void *edx) {
     if (!data || !IsPlayer(data))
         return CacheDisplay_o(unit, edx);
     const uint64_t guid = At<uint64_t>(unit, UNIT_GUID);
-    uint32_t &display = At<uint32_t>(data, DATA_DISPLAYID);
-    const uint32_t race = HasOrbAura(data) ? DisplayExtraRace(display) : 0;
-    if (race == 0) {
-        g_orbRace.erase(guid);
-        return CacheDisplay_o(unit, edx);
+    const uint32_t race = HasOrbAura(data) ? DisplayExtraRace(At<uint32_t>(data, DATA_DISPLAYID)) : 0;
+    uint32_t body = 0;
+    if (race) {
+        LoadTables();
+        const auto it = g_tables.find(race * 2 + At<uint8_t>(data, DATA_SEX));
+        if (it != g_tables.end())
+            body = it->second.nativeDisplay;
     }
-    LoadTables();
-    const uint32_t sex = At<uint8_t>(data, DATA_SEX);
-    const auto it = g_tables.find(race * 2 + sex);
-    if (it == g_tables.end() || it->second.nativeDisplay == 0) {
-        g_orbRace.erase(guid);
-        return CacheDisplay_o(unit, edx);
+    if (body) {
+        // cache the records of the Orb race's own body in the player's sex instead of the NPC's
+        BodyRecord swap(data, body);
+        if (swap.Ok()) {
+            g_orb[guid] = {race, body};
+            return CacheDisplay_o(unit, edx);
+        }
     }
-    // cache the records of the Orb race's own body in the player's sex instead of the NPC's
-    g_orbRace[guid] = race;
-    const uint32_t saved = display;
-    display = it->second.nativeDisplay;
+    g_orb.erase(guid);
     CacheDisplay_o(unit, edx);
-    display = saved;
+}
+
+static const char *__fastcall GetModelPath_h(void *unit, void *edx) {
+    const OrbLook *look = OrbLookOf(unit);
+    if (!look)
+        return GetModelPath_o(unit, edx);
+    BodyRecord swap(At<void *>(unit, UNIT_DATA), look->body);
+    return GetModelPath_o(unit, edx);
 }
 
 static void __fastcall BuildComponent_h(void *unit, void *edx) {
@@ -309,6 +351,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         if (!Hook(Off::UNIT_CACHE_DISPLAY, reinterpret_cast<void *>(&CacheDisplay_h), CacheDisplay_o) ||
             !Hook(Off::UNIT_BUILD_COMPONENT, reinterpret_cast<void *>(&BuildComponent_h), BuildComponent_o) ||
             !Hook(Off::UNIT_GET_MODEL_RACE, reinterpret_cast<void *>(&GetModelRace_h), GetModelRace_o) ||
+            !Hook(Off::UNIT_GET_MODEL_PATH, reinterpret_cast<void *>(&GetModelPath_h), GetModelPath_o) ||
             !Hook(Off::COMPONENT_INIT, reinterpret_cast<void *>(&ComponentInit_h), ComponentInit_o))
             return FALSE;
     } else if (reason == DLL_PROCESS_DETACH) {

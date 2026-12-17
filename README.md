@@ -15,12 +15,12 @@ TrueOrb does only this. It has no Lua functions, slash commands or settings, and
 
 The Orb sets a player's display to a humanoid NPC display. That display has a "display extra" record (race, sex, baked skin, clothes), and its model is that NPC's body. For a player who has the Orb's aura, TrueOrb:
 
-1. when the unit caches its display records (`0x60AFB0`), shows it the native display of the Orb's race in the player's own sex, so the body loads as a real character of that race with no NPC record;
+1. when the unit caches its display records (`0x60AFB0`) and when it asks for its model file (`0x600320`), points the display table's entry for the Orb display at the record of the Orb race's own display in the player's sex, so the body loads as a real character of that race and sex, with no NPC record;
 2. when the model is built (`0x5FB200`), makes the display ID equal the native display ID for that one call, so the builder puts on the player's own gear;
 3. in `CCharacterComponent::Init` (`0x476B90`), sets the race to the Orb's, and maps any skin, face or hair choice that race doesn't have onto one it does. The valid choices come from `ChrRaces.dbc`, `CharSections.dbc`, `CharHairGeosets.dbc` and `CharacterFacialHairStyles.dbc`, read from the client's MPQs;
 4. makes the model race getter (`0x60C6A0`) report the Orb's race, so race-specific models such as helmets fit the body.
 
-Sex is never changed. Every field change is undone before the hooked call returns, and TrueOrb never writes the race byte that `UnitRace` reads.
+Sex is never changed. The player's display field is never changed. The native display (during the build) and the display table entry are restored before the hooked call returns, and TrueOrb never writes the race byte that `UnitRace` reads.
 
 ## Install
 
@@ -42,7 +42,14 @@ build.cmd
 
 ## Status
 
-Not yet tested in game with the real Orb. The appearance fitting is the same code as [TrueMorph](https://github.com/medarrow/TrueMorph), which has been tested on all races.
+Tested in game with a test build that treats the Orb's 16 NPC displays as the Orb, set with [VanillaHelpers](https://github.com/isfir/VanillaHelpers)' `SetUnitDisplayID`, on a female gnome:
+
+- every Orb display gave the right race, in her own gear and still female, male Orb displays included;
+- skin, face and hair carried over and fitted to each race;
+- a helmet used the Orb race's model and fit the head;
+- `UnitRace` and `UnitSex` kept reporting gnome and female, and her display fields were back to normal afterwards.
+
+Not yet tested with the real Orb, which is the only way to check that its aura is picked up.
 
 ## Related
 
