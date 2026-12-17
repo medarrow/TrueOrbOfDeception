@@ -1,18 +1,19 @@
-// TrueOrb: the Orb of Deception (spell 16739) shows players as a real character of the race it picks, in
-// their own gear, instead of as one of its preset NPCs in the NPC's clothes.
+// True Orb of Deception (TrueOrb.dll): the Orb of Deception (spell 16739) shows players as a real character
+// of the race it picks, in their own gear and of their own sex, instead of as one of its preset NPCs.
 //
-// The Orb transforms a player into a humanoid NPC display. Such a display carries a "display extra" record
-// (race, sex, baked skin, clothes), and the client's model builder (CGUnit_C at 0x5FB200) then builds the
-// NPC: the baked skin and the record's clothes. While that builder runs for a player who has the Orb's aura,
+// The Orb sets a player's display to a humanoid NPC display. That display has a "display extra" record
+// (race, sex, baked skin, clothes), and its model is that NPC's body. For a player who has the Orb's aura,
 // TrueOrb:
-//   1. answers "no display extra" (0x60C690), so the builder takes the player branch (own skin, face, hair);
-//   2. makes the display ID equal the native display ID for that call, so the builder puts on the player's
-//      own gear instead of the record's clothes;
-//   3. in CCharacterComponent::Init (0x476B90), swaps race and sex for the Orb's, and maps any skin, face or
-//      hair choice that race doesn't have onto one it does (CharSections, CharHairGeosets and
-//      CharacterFacialHairStyles.dbc, read from the client's MPQs).
-// The race and sex getters still read the display extra, so helmets and the like use the Orb's race too.
-// Nothing changes outside that one build, and nothing at all for players without the Orb.
+//   1. when the unit caches its display records (0x60AFB0), shows it the native display of the Orb's race
+//      in the player's own sex: the body loads as a real character of that race, with no NPC record;
+//   2. when the model is built (0x5FB200), makes the display ID equal the native display ID for that one
+//      call, so the builder puts on the player's own gear;
+//   3. in CCharacterComponent::Init (0x476B90), sets the race to the Orb's and maps any skin, face or hair
+//      choice that race doesn't have onto one it does (CharSections, CharHairGeosets and
+//      CharacterFacialHairStyles.dbc, read from the client's MPQs);
+//   4. makes the model race getter (0x60C6A0) report the Orb's race, so helmets and the like fit the body.
+// Sex is never changed. Every field change is undone before the hooked call returns, and the race byte
+// UnitRace reads is never written. Players without the Orb are untouched.
 //
 // Offsets are for the 1.12.1 (5875) client used by Turtle-based servers. MIT license, see LICENSE.
 
@@ -22,15 +23,21 @@
 #include <iterator>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 #include "MinHook.h"
 
 namespace Off {
 enum : uintptr_t {
+    UNIT_CACHE_DISPLAY = 0x60AFB0,   // void __thiscall CGUnit_C::CacheDisplayRecords()
     UNIT_BUILD_COMPONENT = 0x5FB200, // void __thiscall CGUnit_C::BuildCharacterComponent()
-    UNIT_HAS_DISPLAY_EXTRA = 0x60C690, // bool __thiscall CGUnit_C::HasDisplayExtra()
+    UNIT_GET_MODEL_RACE = 0x60C6A0,  // int __thiscall CGUnit_C::GetModelRace(): extra's race, else own
     COMPONENT_INIT = 0x476B90,       // void __thiscall CCharacterComponent::Init(ComponentData *)
+    DISPLAY_DB_RECORDS = 0xC0DE90,   // CreatureDisplayInfo: record pointers by ID
+    DISPLAY_DB_MAX_ID = 0xC0DE94,
+    EXTRA_DB_RECORDS = 0xC0DEA4,     // CreatureDisplayInfoExtra: record pointers by ID
+    EXTRA_DB_MAX_ID = 0xC0DEA8,
     SFILE_OPEN = 0x6477A0,
     SFILE_READ = 0x648460,
     SFILE_CLOSE = 0x648730,
@@ -40,17 +47,18 @@ enum : uintptr_t {
 static const uint32_t ORB_SPELL = 16739;
 
 // CGUnit_C
-static const uint32_t UNIT_DATA = 0x8;            // descriptor fields
-static const uint32_t UNIT_DISPLAY_EXTRA = 0xB38; // CreatureDisplayInfoExtra record, or null
+static const uint32_t UNIT_DATA = 0x8; // descriptor fields
+static const uint32_t UNIT_GUID = 0x30;
 // descriptor fields (index * 4)
-static const uint32_t DATA_TYPEMASK = 0x8;        // OBJECT_FIELD_TYPE
-static const uint32_t DATA_AURAS = 0xBC;          // UNIT_FIELD_AURA, 48 spell IDs
-static const uint32_t DATA_DISPLAYID = 0x20C;     // UNIT_FIELD_DISPLAYID
+static const uint32_t DATA_TYPEMASK = 0x8;  // OBJECT_FIELD_TYPE
+static const uint32_t DATA_AURAS = 0xBC;    // UNIT_FIELD_AURA, 48 spell IDs
+static const uint32_t DATA_SEX = 0x92;      // UNIT_FIELD_BYTES_0, byte 2
+static const uint32_t DATA_DISPLAYID = 0x20C;
 static const uint32_t DATA_NATIVEDISPLAYID = 0x210;
 static const uint32_t TYPEMASK_PLAYER = 0x10;
-// CreatureDisplayInfoExtra
-static const uint32_t EXTRA_RACE = 0x4;
-static const uint32_t EXTRA_SEX = 0x8;
+// records
+static const uint32_t DISPLAY_EXTRA_ID = 0xC; // CreatureDisplayInfo.extendedDisplayInfoID
+static const uint32_t EXTRA_RACE = 0x4;       // CreatureDisplayInfoExtra.race
 
 #pragma pack(push, 1)
 struct ComponentData {
@@ -77,10 +85,12 @@ static const auto SFileClose = reinterpret_cast<SFileClose_t>(Off::SFILE_CLOSE);
 template <typename T> static T &At(void *base, uint32_t off) {
     return *reinterpret_cast<T *>(reinterpret_cast<uint8_t *>(base) + off);
 }
+template <typename T> static T &Global(uintptr_t addr) { return *reinterpret_cast<T *>(addr); }
 
-// ---- which choices each race has ------------------------------------------------------------------------
+// ---- tables from the client's DBCs ----------------------------------------------------------------------
 
 struct RaceSex {
+    uint32_t nativeDisplay = 0;                        // ChrRaces male / female display
     std::set<uint32_t> skins;                          // CharSections type 0, variation 0: colors
     std::map<uint32_t, std::set<uint32_t>> faces;      // skin -> CharSections type 1 variations
     std::set<uint32_t> hairStyles;                     // CharHairGeosets variations
@@ -122,7 +132,14 @@ static void LoadTables() {
     if (g_tablesTried)
         return;
     g_tablesTried = true;
-    Dbc sections, hair, facial;
+    Dbc races, sections, hair, facial;
+    if (ReadDbc("DBFilesClient\\ChrRaces.dbc", races)) {
+        // id, flags, faction, explorationSound, maleDisplay, femaleDisplay, ...
+        for (uint32_t i = 0; i < races.count; i++) {
+            g_tables[races.Get(i, 0) * 2 + 0].nativeDisplay = races.Get(i, 4);
+            g_tables[races.Get(i, 0) * 2 + 1].nativeDisplay = races.Get(i, 5);
+        }
+    }
     if (ReadDbc("DBFilesClient\\CharSections.dbc", sections)) {
         // id, race, sex, type, variation, color, tex1, tex2, tex3, flags
         for (uint32_t i = 0; i < sections.count; i++) {
@@ -160,7 +177,6 @@ static uint32_t Fit(uint32_t value, const std::set<uint32_t> &valid) {
 }
 
 static void FitToRace(ComponentData &cd) {
-    LoadTables();
     const auto itTable = g_tables.find(cd.race * 2 + cd.sex);
     if (itTable == g_tables.end())
         return;
@@ -175,18 +191,9 @@ static void FitToRace(ComponentData &cd) {
     cd.facialHair = Fit(cd.facialHair, t.facialHair);
 }
 
-// ---- hooks ---------------------------------------------------------------------------------------------
+// ---- Orb players ---------------------------------------------------------------------------------------
 
-using BuildComponent_t = void(__fastcall *)(void *unit, void *edx);
-using HasDisplayExtra_t = int(__fastcall *)(void *unit, void *edx);
-using ComponentInit_t = void(__fastcall *)(void *component, void *edx, ComponentData *data);
-static BuildComponent_t BuildComponent_o = nullptr;
-static HasDisplayExtra_t HasDisplayExtra_o = nullptr;
-static ComponentInit_t ComponentInit_o = nullptr;
-
-// the Orb player whose model is being built, and the race and sex the Orb picked
-static void *g_orbUnit = nullptr;
-static uint32_t g_orbRace = 0, g_orbSex = 0;
+static std::unordered_map<uint64_t, uint32_t> g_orbRace; // player GUID -> race the Orb picked
 
 static bool HasOrbAura(void *data) {
     for (uint32_t i = 0; i < 48; i++)
@@ -195,42 +202,93 @@ static bool HasOrbAura(void *data) {
     return false;
 }
 
-static void __fastcall BuildComponent_h(void *unit, void *edx) {
-    void *data = At<void *>(unit, UNIT_DATA);
-    void *extra = At<void *>(unit, UNIT_DISPLAY_EXTRA);
-    if (!data || !extra || !(At<uint32_t>(data, DATA_TYPEMASK) & TYPEMASK_PLAYER) || !HasOrbAura(data))
-        return BuildComponent_o(unit, edx);
-
-    void *const savedUnit = g_orbUnit;
-    const uint32_t savedRace = g_orbRace, savedSex = g_orbSex;
-    g_orbUnit = unit;
-    g_orbRace = At<uint32_t>(extra, EXTRA_RACE);
-    g_orbSex = At<uint32_t>(extra, EXTRA_SEX);
-    // display == native makes the builder dress the player in their own gear
-    uint32_t &native = At<uint32_t>(data, DATA_NATIVEDISPLAYID);
-    const uint32_t savedNative = native;
-    native = At<uint32_t>(data, DATA_DISPLAYID);
-
-    BuildComponent_o(unit, edx);
-
-    native = savedNative;
-    g_orbUnit = savedUnit;
-    g_orbRace = savedRace;
-    g_orbSex = savedSex;
+// the race of a display's NPC record, or 0
+static uint32_t DisplayExtraRace(uint32_t displayId) {
+    if (displayId > Global<uint32_t>(Off::DISPLAY_DB_MAX_ID))
+        return 0;
+    void *display = Global<void **>(Off::DISPLAY_DB_RECORDS)[displayId];
+    if (!display)
+        return 0;
+    const uint32_t extraId = At<uint32_t>(display, DISPLAY_EXTRA_ID);
+    if (extraId == 0 || extraId > Global<uint32_t>(Off::EXTRA_DB_MAX_ID))
+        return 0;
+    void *extra = Global<void **>(Off::EXTRA_DB_RECORDS)[extraId];
+    return extra ? At<uint32_t>(extra, EXTRA_RACE) : 0;
 }
 
-static int __fastcall HasDisplayExtra_h(void *unit, void *edx) {
-    if (unit == g_orbUnit && unit != nullptr)
+static bool IsPlayer(void *data) { return (At<uint32_t>(data, DATA_TYPEMASK) & TYPEMASK_PLAYER) != 0; }
+
+// the Orb race for a unit TrueOrb is showing as a real character, or 0
+static uint32_t OrbRaceOf(void *unit) {
+    if (g_orbRace.empty() || !unit)
         return 0;
-    return HasDisplayExtra_o(unit, edx);
+    const auto it = g_orbRace.find(At<uint64_t>(unit, UNIT_GUID));
+    return it != g_orbRace.end() ? it->second : 0;
+}
+
+// ---- hooks ---------------------------------------------------------------------------------------------
+
+using UnitThiscall_t = void(__fastcall *)(void *unit, void *edx);
+using GetModelRace_t = uint32_t(__fastcall *)(void *unit, void *edx);
+using ComponentInit_t = void(__fastcall *)(void *component, void *edx, ComponentData *data);
+static UnitThiscall_t CacheDisplay_o = nullptr;
+static UnitThiscall_t BuildComponent_o = nullptr;
+static GetModelRace_t GetModelRace_o = nullptr;
+static ComponentInit_t ComponentInit_o = nullptr;
+
+static uint32_t g_buildRace = 0; // Orb race of the player whose model is being built, 0 otherwise
+
+static void __fastcall CacheDisplay_h(void *unit, void *edx) {
+    void *data = At<void *>(unit, UNIT_DATA);
+    if (!data || !IsPlayer(data))
+        return CacheDisplay_o(unit, edx);
+    const uint64_t guid = At<uint64_t>(unit, UNIT_GUID);
+    uint32_t &display = At<uint32_t>(data, DATA_DISPLAYID);
+    const uint32_t race = HasOrbAura(data) ? DisplayExtraRace(display) : 0;
+    if (race == 0) {
+        g_orbRace.erase(guid);
+        return CacheDisplay_o(unit, edx);
+    }
+    LoadTables();
+    const uint32_t sex = At<uint8_t>(data, DATA_SEX);
+    const auto it = g_tables.find(race * 2 + sex);
+    if (it == g_tables.end() || it->second.nativeDisplay == 0) {
+        g_orbRace.erase(guid);
+        return CacheDisplay_o(unit, edx);
+    }
+    // cache the records of the Orb race's own body in the player's sex instead of the NPC's
+    g_orbRace[guid] = race;
+    const uint32_t saved = display;
+    display = it->second.nativeDisplay;
+    CacheDisplay_o(unit, edx);
+    display = saved;
+}
+
+static void __fastcall BuildComponent_h(void *unit, void *edx) {
+    const uint32_t race = OrbRaceOf(unit);
+    if (race == 0)
+        return BuildComponent_o(unit, edx);
+    void *data = At<void *>(unit, UNIT_DATA);
+    // display == native makes the builder dress the player in their own gear
+    uint32_t &native = At<uint32_t>(data, DATA_NATIVEDISPLAYID);
+    const uint32_t savedNative = native, savedBuildRace = g_buildRace;
+    native = At<uint32_t>(data, DATA_DISPLAYID);
+    g_buildRace = race;
+    BuildComponent_o(unit, edx);
+    g_buildRace = savedBuildRace;
+    native = savedNative;
+}
+
+static uint32_t __fastcall GetModelRace_h(void *unit, void *edx) {
+    const uint32_t race = OrbRaceOf(unit);
+    return race ? race : GetModelRace_o(unit, edx);
 }
 
 static void __fastcall ComponentInit_h(void *component, void *edx, ComponentData *data) {
-    if (g_orbUnit == nullptr || data == nullptr)
+    if (g_buildRace == 0 || data == nullptr)
         return ComponentInit_o(component, edx, data);
     ComponentData copy = *data;
-    copy.race = g_orbRace;
-    copy.sex = g_orbSex;
+    copy.race = g_buildRace;
     FitToRace(copy);
     ComponentInit_o(component, edx, &copy);
 }
@@ -248,8 +306,9 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         DisableThreadLibraryCalls(module);
         if (MH_Initialize() != MH_OK)
             return FALSE;
-        if (!Hook(Off::UNIT_BUILD_COMPONENT, reinterpret_cast<void *>(&BuildComponent_h), BuildComponent_o) ||
-            !Hook(Off::UNIT_HAS_DISPLAY_EXTRA, reinterpret_cast<void *>(&HasDisplayExtra_h), HasDisplayExtra_o) ||
+        if (!Hook(Off::UNIT_CACHE_DISPLAY, reinterpret_cast<void *>(&CacheDisplay_h), CacheDisplay_o) ||
+            !Hook(Off::UNIT_BUILD_COMPONENT, reinterpret_cast<void *>(&BuildComponent_h), BuildComponent_o) ||
+            !Hook(Off::UNIT_GET_MODEL_RACE, reinterpret_cast<void *>(&GetModelRace_h), GetModelRace_o) ||
             !Hook(Off::COMPONENT_INIT, reinterpret_cast<void *>(&ComponentInit_h), ComponentInit_o))
             return FALSE;
     } else if (reason == DLL_PROCESS_DETACH) {

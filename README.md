@@ -1,8 +1,8 @@
-# TrueOrb
+# True Orb of Deception
 
-A client DLL for World of Warcraft 1.12.1 (build 5875, the client Turtle WoW–based servers use). It makes the **Orb of Deception** show players as a real character of the race it picks, in their own gear.
+`TrueOrb.dll` is a client DLL for World of Warcraft 1.12.1 (build 5875, the client Turtle WoW–based servers use). It makes the **Orb of Deception** show players as a real character of the race it picks, in their own gear and of their own sex.
 
-Normally the Orb (spell 16739) turns you into one of 16 preset NPCs of the other faction, wearing that NPC's clothes and with its face and hair. With TrueOrb you keep your own gear, and your own skin, face and hair choices carry over to the new race.
+Normally the Orb (spell 16739) turns you into one of 16 preset NPCs of the other faction, wearing that NPC's clothes and with its face and hair. With TrueOrb only your race changes: you keep your own gear and your own sex, and your skin, face and hair choices carry over to the new race.
 
 TrueOrb does only this. It has no Lua functions, slash commands or settings, and it doesn't need any other DLL or addon.
 
@@ -13,17 +13,18 @@ TrueOrb does only this. It has no Lua functions, slash commands or settings, and
 
 ## How it works
 
-The Orb transforms a player into a humanoid NPC display, which carries a "display extra" record: race, sex, baked skin and clothes. The client's model builder (`0x5FB200`) normally builds that NPC. While it runs for a player who has the Orb's aura, TrueOrb:
+The Orb sets a player's display to a humanoid NPC display. That display has a "display extra" record (race, sex, baked skin, clothes), and its model is that NPC's body. For a player who has the Orb's aura, TrueOrb:
 
-1. answers "no display extra" (`0x60C690`), so the builder takes the player branch and uses the player's own skin, face and hair;
-2. makes the display ID equal the native display ID for that one call, so the builder puts on the player's own gear instead of the NPC's clothes;
-3. in `CCharacterComponent::Init` (`0x476B90`), sets race and sex to the Orb's, and maps any skin, face or hair choice that race doesn't have onto one it does. The valid choices come from `CharSections.dbc`, `CharHairGeosets.dbc` and `CharacterFacialHairStyles.dbc`, read from the client's MPQs.
+1. when the unit caches its display records (`0x60AFB0`), shows it the native display of the Orb's race in the player's own sex, so the body loads as a real character of that race with no NPC record;
+2. when the model is built (`0x5FB200`), makes the display ID equal the native display ID for that one call, so the builder puts on the player's own gear;
+3. in `CCharacterComponent::Init` (`0x476B90`), sets the race to the Orb's, and maps any skin, face or hair choice that race doesn't have onto one it does. The valid choices come from `ChrRaces.dbc`, `CharSections.dbc`, `CharHairGeosets.dbc` and `CharacterFacialHairStyles.dbc`, read from the client's MPQs;
+4. makes the model race getter (`0x60C6A0`) report the Orb's race, so race-specific models such as helmets fit the body.
 
-The race and sex getters still read the display extra, so race-specific models such as helmets use the Orb's race. Every change is undone when the builder returns. TrueOrb never writes the race byte that `UnitRace` reads.
+Sex is never changed. Every field change is undone before the hooked call returns, and TrueOrb never writes the race byte that `UnitRace` reads.
 
 ## Install
 
-1. Download `TrueOrb.dll` from the [latest release](https://github.com/medarrow/TrueOrb/releases/latest) and put it in the game folder, next to `WoW.exe`.
+1. Download `TrueOrb.dll` from the [latest release](https://github.com/medarrow/True-Orb-of-Deception/releases/latest) and put it in the game folder, next to `WoW.exe`.
 2. Add a line `TrueOrb.dll` to `dlls.txt` (read by [VanillaFixes](https://github.com/hannesmann/vanillafixes) or your server's launcher).
 3. Restart the game.
 
@@ -32,8 +33,8 @@ The race and sex getters still read the display extra, so race-specific models s
 Needs Visual Studio 2022 with the C++ x86 tools.
 
 ```
-git clone --recursive https://github.com/medarrow/TrueOrb.git
-cd TrueOrb
+git clone --recursive https://github.com/medarrow/True-Orb-of-Deception.git
+cd True-Orb-of-Deception
 build.cmd
 ```
 
